@@ -4,627 +4,521 @@
 
 =head1 NAME
 
-mib2zabbix_zbx7.pl - SNMP MIB to Zabbix 7.x Template
+mib2zabbix_zbx7_fixed.pl - SNMP MIB to Zabbix 7.x template JSON
 
 =head1 SYNOPSIS
 
-mib2zabbix_zbx7.pl -o <OID> [OPTIONS]...
+  perl mib2zabbix_zbx7_fixed.pl -o <OID|MODULE::label> -f template.json [OPTIONS]
 
-Generates a Zabbix template XML from loaded Net-SNMP MIBs.
-For SNMP tables it uses the modern Zabbix 7.x pattern:
+=head1 DESCRIPTION
 
-    SNMP walk[] master item -> dependent LLD rule -> dependent item prototypes
+Generates a Zabbix 7.x importable JSON template from loaded Net-SNMP MIBs.
+Scalar OIDs are generated as ordinary SNMP_AGENT items.
+SNMP tables are generated as:
+
+  SNMP_AGENT master item with walk[entryOID]
+  DEPENDENT discovery rule with SNMP_WALK_TO_JSON preprocessing
+  DEPENDENT item prototypes with SNMP_WALK_VALUE preprocessing
+
+This avoids the old discovery[macro,oid,...] method and avoids XML::Simple
+hash/array/key serialization problems.
 
 =cut
 
 use strict;
-#use warnings;
+use warnings;
 
 use Cwd 'abs_path';
 use Date::Format;
+use Digest::MD5 qw(md5_hex);
 use Encode qw(decode encode);
 use File::Basename;
-use Pod::Usage;
 use Getopt::Long;
+use JSON::PP;
+use Pod::Usage;
 use SNMP;
-use XML::Simple;
 
-use constant SCRIPT_NAME => basename($0);
-use constant BASE_PATH   => dirname(abs_path($0));
+my %VALUE_TYPE = (
+    BITS       => 'TEXT',
+    COUNTER    => 'UNSIGNED',
+    COUNTER32  => 'UNSIGNED',
+    COUNTER64  => 'UNSIGNED',
+    GAUGE      => 'UNSIGNED',
+    GAUGE32    => 'UNSIGNED',
+    INTEGER    => 'FLOAT',
+    INTEGER32  => 'FLOAT',
+    IPADDR     => 'TEXT',
+    NETADDR    => 'TEXT',
+    NETADDDR   => 'TEXT',
+    OBJECTID   => 'TEXT',
+    OCTETSTR   => 'TEXT',
+    OPAQUE     => 'TEXT',
+    TICKS      => 'UNSIGNED',
+    UNSIGNED32 => 'UNSIGNED',
+);
 
-# Zabbix Item status
-use constant ZBX_ITEM_ENABLED       => 0;
-use constant ZBX_ITEM_DISABLED      => 1;
+my %opts = (
+    delay        => '1m',
+    disc_delay   => '1h',
+    enableitems  => 0,
+    group        => 'Templates',
+    history      => '7d',
+    trends       => '365d',
+    oid          => '.1',
+    snmpcomm     => 'public',
+    snmpport     => 161,
+    snmpver      => 2,
+    v3auth_level => 'noAuthNoPriv',
+    v3context    => '',
+    v3user       => '',
+    v3auth_protocol => 'MD5',
+    v3auth_pass  => '',
+    v3sec_protocol => 'DES',
+    v3sec_pass   => '',
+    format       => 'json',
+);
 
-# Zabbix Item Type IDs
-use constant ZBX_ITEM_TYPE_SNMPV1      => 1;
-use constant ZBX_ITEM_TYPE_SNMPV2      => 4;
-use constant ZBX_ITEM_TYPE_SNMPV3      => 6;
-use constant ZBX_ITEM_TYPE_SNMPTRAP    => 17;
-use constant ZBX_ITEM_TYPE_DEPENDENT   => 18;
+my $cmd = basename($0) . ' ' . join(' ', @ARGV);
 
-# Zabbix Item Value Type IDs
-use constant ZBX_VAL_TYPE_FLOAT     => 0;
-use constant ZBX_VAL_TYPE_CHAR      => 1;
-use constant ZBX_VAL_TYPE_LOG       => 2;
-use constant ZBX_VAL_TYPE_UINT      => 3;
-use constant ZBX_VAL_TYPE_TEXT      => 4;
-
-# Zabbix Item Storage types (delta)
-use constant ZBX_ITEM_STORE_ASIS        => 0;
-use constant ZBX_ITEM_STORE_SPEED       => 1;
-use constant ZBX_ITEM_STORE_CHANGE      => 2;
-
-# Zabbix Item SNMPv3 constants
-use constant ZBX_V3_PRIV_DES            => 0;
-use constant ZBX_V3_PRIV_AES            => 1;
-use constant ZBX_V3_AUTH_MD5            => 0;
-use constant ZBX_V3_AUTH_SHA            => 1;
-use constant ZBX_V3_SEC_NOAUTHNOPRIV    => 0;
-use constant ZBX_V3_SEC_AUTHNOPRIV      => 1;
-use constant ZBX_V3_SEC_AUTHPRIV        => 2;
-
-# Zabbix preprocessing type IDs
-use constant ZBX_PREPROC_SNMP_WALK_VALUE   => 28;
-use constant ZBX_PREPROC_SNMP_WALK_TO_JSON => 29;
-
-my $type_map = {
-    'BITS'          => ZBX_VAL_TYPE_TEXT,
-    'COUNTER'       => ZBX_VAL_TYPE_UINT,
-    'COUNTER32'     => ZBX_VAL_TYPE_UINT,
-    'COUNTER64'     => ZBX_VAL_TYPE_UINT,
-    'GAUGE'         => ZBX_VAL_TYPE_UINT,
-    'GAUGE32'       => ZBX_VAL_TYPE_UINT,
-    'INTEGER'       => ZBX_VAL_TYPE_FLOAT,
-    'INTEGER32'     => ZBX_VAL_TYPE_FLOAT,
-    'IPADDR'        => ZBX_VAL_TYPE_TEXT,
-    'NETADDDR'      => ZBX_VAL_TYPE_TEXT,
-    'NOTIF'         => ZBX_ITEM_TYPE_SNMPTRAP,
-    'TRAP'          => ZBX_ITEM_TYPE_SNMPTRAP,
-    'OBJECTID'      => ZBX_VAL_TYPE_TEXT,
-    'OCTETSTR'      => ZBX_VAL_TYPE_TEXT,
-    'OPAQUE'        => ZBX_VAL_TYPE_TEXT,
-    'TICKS'         => ZBX_VAL_TYPE_UINT,
-    'UNSIGNED32'    => ZBX_VAL_TYPE_UINT
-};
-
-my $snmpver_map = {
-    1 => ZBX_ITEM_TYPE_SNMPV1,
-    2 => ZBX_ITEM_TYPE_SNMPV2,
-    3 => ZBX_ITEM_TYPE_SNMPV3
-};
-
-my $snmpv3_auth_level_map = {
-    'noauthnopriv'  => ZBX_V3_SEC_NOAUTHNOPRIV,
-    'authnopriv'    => ZBX_V3_SEC_AUTHNOPRIV,
-    'authpriv'      => ZBX_V3_SEC_AUTHPRIV
-};
-
-my $snmpv3_auth_protocol_map = {
-    'md5' => ZBX_V3_AUTH_MD5,
-    'sha' => ZBX_V3_AUTH_SHA
-};
-
-my $snmpv3_sec_protocol_map = {
-    'des' => ZBX_V3_PRIV_DES,
-    'aes' => ZBX_V3_PRIV_AES
-};
-
-my $opts =  {
-    delay               => 60,
-    disc_delay          => 3600,
-    enableitems         => 0,
-    group               => 'Templates',
-    history             => 7,
-    trends              => 365,
-    oid                 => '.1',
-    snmpcomm            => 'public',
-    snmpport            => 161,
-    snmpver             => 2,
-    v3auth_level        => 'noAuthNoPriv',
-    v3context           => '',
-    v3user              => '',
-    v3auth_protocol     => 'md5',
-    v3auth_pass         => '',
-    v3sec_protocol      => 'des',
-    v3sec_pass          => ''
-};
-
-my $cmd = basename($0) . " @ARGV";
-
-Getopt::Long::Configure ("posix_default", "bundling");
+Getopt::Long::Configure('posix_default', 'bundling');
 GetOptions(
-    'f|filename=s'       => \$opts->{ filename },
-    'N|name=s'           => \$opts->{ name },
-    'G|group=s'          => \$opts->{ group },
-    'o|oid=s'            => \$opts->{ oid },
-    'e|enable-items'     => \$opts->{ enableitems },
-    'v|snmpver=i'        => \$opts->{ snmpver },
-    'p|port=i'           => \$opts->{ snmpport },
-    'c|community=s'      => \$opts->{ snmpcomm },
-    'L|level=s'          => \$opts->{ v3auth_level },
-    'n|context=s'        => \$opts->{ v3context },
-    'u|username=s'       => \$opts->{ v3user },
-    'a|auth=s'           => \$opts->{ v3auth_protocol },
-    'A|authpass=s'       => \$opts->{ v3auth_pass },
-    'x|privacy=s'        => \$opts->{ v3sec_protocol },
-    'X|privpass=s'       => \$opts->{ v3sec_pass },
-    'check-delay=i'      => \$opts->{ delay },
-    'disc-delay=i'       => \$opts->{ disc_delay },
-    'history=i'          => \$opts->{ history },
-    'trends=i'           => \$opts->{ trends },
-    'h|help'             => \$opts->{ help }
-) || pod2usage();
+    'f|filename=s'      => \$opts{filename},
+    'N|name=s'          => \$opts{name},
+    'G|group=s'         => \$opts{group},
+    'o|oid=s'           => \$opts{oid},
+    'e|enable-items'    => \$opts{enableitems},
+    'v|snmpver=i'       => \$opts{snmpver},
+    'p|port=i'          => \$opts{snmpport},
+    'c|community=s'     => \$opts{snmpcomm},
+    'L|level=s'         => \$opts{v3auth_level},
+    'n|context=s'       => \$opts{v3context},
+    'u|username=s'      => \$opts{v3user},
+    'a|auth=s'          => \$opts{v3auth_protocol},
+    'A|authpass=s'      => \$opts{v3auth_pass},
+    'x|privacy=s'       => \$opts{v3sec_protocol},
+    'X|privpass=s'      => \$opts{v3sec_pass},
+    'check-delay=s'     => \$opts{delay},
+    'disc-delay=s'      => \$opts{disc_delay},
+    'history=s'         => \$opts{history},
+    'trends=s'          => \$opts{trends},
+    'format=s'          => \$opts{format},
+    'h|help'            => \$opts{help},
+) or pod2usage(2);
 
-pod2usage({ -exitval => 0 }) if ($opts->{ help });
+pod2usage({ -exitval => 0, -verbose => 2 }) if $opts{help};
 
-die "Unsupported SNMP version '$opts->{ snmpver }'\n" unless defined $snmpver_map->{ $opts->{ snmpver } };
+die "Only JSON output is supported in this fixed Zabbix 7.x version. Use --format json.\n"
+    if lc($opts{format}) ne 'json';
 
-if ($opts->{ snmpver } == 3) {
-    $opts->{ snmpcomm } = '';
-    foreach my $pair (
-        ['v3auth_level',    $snmpv3_auth_level_map,    'authentication level'],
-        ['v3auth_protocol', $snmpv3_auth_protocol_map, 'authentication protocol'],
-        ['v3sec_protocol',  $snmpv3_sec_protocol_map,  'privacy protocol']
-    ) {
-        my ($key, $map, $name) = @$pair;
-        my $val = lc($opts->{$key});
-        die "Unknown $name '$opts->{$key}'\n" unless defined $map->{$val};
-        $opts->{$key} = $map->{$val};
-    }
-}
+die "Unsupported SNMP version '$opts{snmpver}'. Use 1, 2, or 3.\n"
+    unless $opts{snmpver} =~ /^[123]$/;
 
-my %item_base_template = (
-    allowed_hosts           => '',
-    applications            => [],
-    authtype                => '0',
-    delay_flex              => '',
-    ipmi_sensor             => '',
-    params                  => '',
-    password                => '',
-    port                    => '{$SNMP_PORT}',
-    privatekey              => '',
-    publickey               => '',
-    snmp_community          => $opts->{ snmpver } < 3 ? '{$SNMP_COMMUNITY}' : '',
-    snmpv3_authpassphrase   => $opts->{ snmpver } == 3 ? '{$SNMP_AUTHPASS}' : '',
-    snmpv3_authprotocol     => $opts->{ snmpver } == 3 ? $opts->{ v3auth_protocol } : '0',
-    snmpv3_contextname      => $opts->{ snmpver } == 3 ? '{$SNMP_CONTEXT}' : '',
-    snmpv3_privpassphrase   => $opts->{ snmpver } == 3 ? '{$SNMP_PRIVPASS}' : '',
-    snmpv3_privprotocol     => $opts->{ snmpver } == 3 ? $opts->{ v3sec_protocol } : '0',
-    snmpv3_securitylevel    => $opts->{ snmpver } == 3 ? $opts->{ v3auth_level } : '0',
-    snmpv3_securityname     => $opts->{ snmpver } == 3 ? '{$SNMP_USER}' : '',
-    status                  => ($opts->{ enableitems } ? ZBX_ITEM_ENABLED : ZBX_ITEM_DISABLED),
-    username                => '',
-);
-
-my %item_template = (
-    data_type               => '0',
-    delay                   => $opts->{ delay },
-    delta                   => '0',
-    formula                 => '1',
-    history                 => $opts->{ history },
-    inventory_link          => '0',
-    multiplier              => '0',
-    trends                  => $opts->{ trends },
-    units                   => '',
-    valuemap                => '',
-    logtimefmt              => '',
-);
-%item_template = (%item_base_template, %item_template);
-
-my %disc_rule_template = (
-    delay                   => $opts->{ disc_delay },
-    lifetime                => '30d',
-    filter                  => {
-        evaltype            => 0,
-        formula             => undef,
-        conditions          => undef
-    },
-    host_prototypes         => [],
-    item_prototypes         => [],
-    graph_prototypes        => [],
-    trigger_prototypes      => []
-);
-%disc_rule_template = (%item_base_template, %disc_rule_template);
-
-my %trap_template = (
-    allowed_hosts           => '', applications => [], authtype => 0, data_type => 0,
-    delay => '0', delay_flex => '', delta => 0, description => '', formula => 1,
-    history => $opts->{ history }, inventory_link => 0, ipmi_sensor => '',
-    logtimefmt => 'hh:mm:ss dd/MM/yyyy', multiplier => '0', params => '',
-    password => '', port => '', privatekey => '', publickey => '', snmp_community => '',
-    snmp_oid => '', snmpv3_authpassphrase => '', snmpv3_authprotocol => 0,
-    snmpv3_contextname => '', snmpv3_privpassphrase => '', snmpv3_privprotocol => 0,
-    snmpv3_securitylevel => 0, snmpv3_securityname => '',
-    status => ($opts->{ enableitems } ? ZBX_ITEM_ENABLED : ZBX_ITEM_DISABLED),
-    trends => $opts->{ trends }, type => ZBX_ITEM_TYPE_SNMPTRAP, units => '',
-    username => '', value_type => ZBX_VAL_TYPE_LOG, valuemap => ''
-);
-
-my %item_proto_template = ( application_prototypes  => undef );
-%item_proto_template = (%item_template, %item_proto_template);
-
-my $valuemaps = {};
-
-sub utf8_sanitize {
-    my ($malformed_utf8) = @_;
-    return '' unless defined $malformed_utf8;
-    my $octets = decode('UTF-8', $malformed_utf8, Encode::FB_DEFAULT);
-    return encode('UTF-8', $octets, Encode::FB_DEFAULT);
-}
-
-sub oid_path {
-    my ($oid) = @_;
-    my $path = $oid->{ label } || '';
-    my $node = $oid;
-    while ($node = $node->{ parent }) {
-        $path = "$node->{ label }.$path" if defined $node->{ label };
-    }
-    return $path;
+sub clean_str {
+    my ($s) = @_;
+    return '' unless defined $s;
+    my $decoded = decode('UTF-8', $s, Encode::FB_DEFAULT);
+    my $encoded = encode('UTF-8', $decoded, Encode::FB_DEFAULT);
+    $encoded =~ s/\r\n/\n/g;
+    $encoded =~ s/^\s+|\s+$//g;
+    $encoded =~ s/[ \t]{2,}/ /g;
+    return $encoded;
 }
 
 sub zbx_key_safe {
     my ($s) = @_;
     $s = '' unless defined $s;
-    $s =~ s/[^A-Za-z0-9_.-]/_/g;
-    return $s;
+    $s =~ s/[^A-Za-z0-9_.\[\],{}#:-]/_/g;
+    $s =~ s/_+/_/g;
+    $s =~ s/^_+|_+$//g;
+    return $s || 'item';
 }
 
-sub oid_format_for_node {
+sub uuid_for {
+    my ($kind, @parts) = @_;
+    return substr(md5_hex(join('|', 'mib2zabbix7', $kind, @parts)), 0, 32);
+}
+
+sub oid_path {
     my ($node) = @_;
-    # Zabbix formats for SNMP walk value/to JSON: 0 unchanged, 1 UTF-8 from HEX,
-    # 2 MAC from HEX, 3 Integer from BITS.
-    return 3 if defined($node->{ type }) && $node->{ type } eq 'BITS';
-    return 0;
+    my @parts;
+    while ($node) {
+        unshift @parts, $node->{label} if defined $node->{label} && $node->{label} ne '';
+        $node = $node->{parent};
+    }
+    return join('.', @parts);
 }
 
-sub node_to_item {
-    my ($node, $template) = @_;
-    $template = $template || \%item_template;
-
-    my $item = { %{ $template } };
-    $item->{ name } = $node->{ label };
-    $item->{ snmp_oid } = $node->{ objectID };
-
-    if ($node->{ units }) {
-        if ($node->{ units } =~ /^seconds$/i) { $item->{ units } = 's'; }
-        elsif ($node->{ units } =~ /^(hundreds of seconds)$/i) { $item->{ units } = 's'; $item->{ multiplier } = '1'; $item->{ formula } = '100'; }
-        elsif ($node->{ units } =~ /^(milliseconds|milli-seconds)$/i) { $item->{ units } = 's'; $item->{ multiplier } = '1'; $item->{ formula } = '.001'; }
-        elsif ($node->{ units } =~ /^microseconds$/i) { $item->{ units } = 's'; $item->{ multiplier } = '1'; $item->{ formula } = '.000001'; }
-        elsif ($node->{ units } =~ /^(octets|bytes)$/i) { $item->{ units } = 'B'; }
-        elsif ($node->{ units } =~ /^(k-octets|kbytes|kb)$/i) { $item->{ units } = 'B'; $item->{ multiplier } = '1'; $item->{ formula } = '.001'; }
-        elsif ($node->{ units } =~ /^(bits per second)$/i) { $item->{ units } = 'b'; }
-        elsif ($node->{ units } =~ /^(kbps|kilobits per second)$/i) { $item->{ units } = 'b'; $item->{ multiplier } = '1'; $item->{ formula } = '.001'; }
-        elsif ($node->{ units } =~ /^percent$/i) { $item->{ units } = '%'; }
-        elsif ($node->{ units } =~ /\/s$/i) { $item->{ units } = substr($node->{ units }, 0, -2) . "/sec"; }
-        else { $item->{ units } = $node->{ units }; }
-    }
-
-    %{ $item } = (%{ $template }, %{ $item } );
-    $item->{ type } = $snmpver_map->{ $opts->{ snmpver } };
-    $item->{ key } = zbx_key_safe("$node->{ moduleID }.$node->{ label }");
-
-    if ($node->{ type }) {
-        $item->{ value_type } = $type_map->{ $node->{ type } };
-        print STDERR "No type mapping found for type $node->{ type } in $node->{ objectID }\n" unless defined($item->{ value_type });
-    }
-
-    if ($node->{ type } && grep { $_ eq $node->{ type } } qw(COUNTER COUNTER32 COUNTER64)) {
-        $item->{ delta } = ZBX_ITEM_STORE_SPEED;
-        if ($item->{ units } =~ /^s$/) { $item->{ units } = '/sec'; }
-        elsif ($item->{ units } =~ /^b$/i) { $item->{ units } .= 'ps'; }
-        else { $item->{ units } .= '/sec'; }
-    }
-
-    if ($node->{ type } && $node->{ type } eq 'TICKS') {
-        $item->{ multiplier } = '1';
-        $item->{ formula } = '.01';
-        $item->{ units } = 'uptime';
-    }
-
-    $item->{ description } = utf8_sanitize($node->{ description });
-    if ($item->{ description }) {
-        $item->{ description } =~ s/^\s+|\s+$|\n//g;
-        $item->{ description } =~ s/\s{2,}/ /g;
-    }
-
-    if ($node->{ enums } && scalar keys %{ $node->{ enums } }) {
-        my $map_name = "$node->{ moduleID }::$node->{ label }";
-        $map_name = substr($map_name,0,61) . "..." if length($map_name) > 64;
-        $valuemaps->{ $map_name }->{ 'mappings' } = [];
-        foreach(keys %{ $node->{ enums } }) {
-            push(@{ $valuemaps->{ $map_name }->{ 'mappings' } }, { value => $node->{ enums }->{ $_ }, newvalue => $_ });
-        }
-        $item->{ valuemap } = { name => $map_name };
-    }
-
-    return $item;
+sub snmp_walk_format_for_node {
+    my ($node) = @_;
+    return '3' if defined($node->{type}) && $node->{type} eq 'BITS';
+    return '0';
 }
 
-sub node_to_trapitem {
-    my ($node, $template) = @_;
-    $template = $template || \%trap_template;
-    my $item = { %{ $template } };
-    $item->{ name } = "SNMP Trap: $node->{ moduleID }::$node->{ label }";
-    %{ $item } = (%{ $template }, %{ $item } );
-    my $oid = $node->{ objectID };
-    $oid =~ s/\./\\./g;
-    $item->{ key } = "snmptrap[\"\\s$oid\\s\"]";
+sub value_type_for_node {
+    my ($node) = @_;
+    return 'TEXT' unless defined $node->{type};
+    return $VALUE_TYPE{ $node->{type} } || 'TEXT';
+}
 
-    my $desc = '';
-    if ($node->{ description }) {
-        $desc = $node->{ description };
-        $desc =~ s/^\s+|\s+$|\n//g;
-        $desc =~ s/\s{2,}/ /g;
-    }
+sub is_counter_type {
+    my ($node) = @_;
+    return 0 unless defined $node->{type};
+    return $node->{type} eq 'COUNTER' || $node->{type} eq 'COUNTER32' || $node->{type} eq 'COUNTER64';
+}
 
-    if (defined($node->{ varbinds }) && scalar @{ $node->{ varbinds } }) {
-        $desc .= "\n\n" if $desc ne '';
-        $desc .= "Varbinds:\n";
-        for(my $i = 0; $i < scalar @{ $node->{ varbinds } }; $i++) {
-            my $varbind_label = $node->{ varbinds }[$i];
-            $desc .= "$i. $varbind_label";
-            my $varbind_path = "$node->{ moduleID }::$varbind_label";
-            my $varbind = $SNMP::MIB{ $varbind_path };
-            if (defined($varbind)) {
-                $desc .= " ($varbind->{ type })\n" if $varbind->{ type };
-                if ($varbind->{ description }) {
-                    my $vbdesc = $varbind->{ description };
-                    $vbdesc =~ s/[ \t]+/ /g;
-                    $vbdesc =~ s/^ ?/      /mg;
-                    $desc .= "$vbdesc\n\n";
-                }
-            } else { $desc .= "\n"; }
+sub normalize_units_and_preproc {
+    my ($node, $item) = @_;
+    my @pre;
+
+    if (defined $node->{units} && $node->{units} ne '') {
+        my $u = $node->{units};
+        if ($u =~ /^seconds$/i) { $item->{units} = 's'; }
+        elsif ($u =~ /^hundreds of seconds$/i) {
+            $item->{units} = 's';
+            push @pre, { type => 'MULTIPLIER', parameters => ['100'] };
         }
+        elsif ($u =~ /^(milliseconds|milli-seconds)$/i) {
+            $item->{units} = 's';
+            push @pre, { type => 'MULTIPLIER', parameters => ['0.001'] };
+        }
+        elsif ($u =~ /^microseconds$/i) {
+            $item->{units} = 's';
+            push @pre, { type => 'MULTIPLIER', parameters => ['0.000001'] };
+        }
+        elsif ($u =~ /^(octets|bytes)$/i) { $item->{units} = 'B'; }
+        elsif ($u =~ /^(k-octets|kbytes|kb)$/i) {
+            $item->{units} = 'B';
+            push @pre, { type => 'MULTIPLIER', parameters => ['1000'] };
+        }
+        elsif ($u =~ /^(bits per second)$/i) { $item->{units} = 'bps'; }
+        elsif ($u =~ /^(kbps|kilobits per second)$/i) {
+            $item->{units} = 'bps';
+            push @pre, { type => 'MULTIPLIER', parameters => ['1000'] };
+        }
+        elsif ($u =~ /^percent$/i) { $item->{units} = '%'; }
+        elsif ($u =~ /\/s$/i) { $item->{units} = substr($u, 0, -2) . '/sec'; }
+        else { $item->{units} = $u; }
     }
-    $item->{ description } = $desc;
-    return $item;
+
+    if (defined($node->{type}) && $node->{type} eq 'TICKS') {
+        $item->{units} = 'uptime';
+        push @pre, { type => 'MULTIPLIER', parameters => ['0.01'] };
+    }
+
+    if (is_counter_type($node)) {
+        push @pre, { type => 'CHANGE_PER_SECOND', parameters => [] };
+        if (!defined $item->{units} || $item->{units} eq '') { $item->{units} = '/sec'; }
+        elsif ($item->{units} eq 's') { $item->{units} = '/sec'; }
+        elsif ($item->{units} eq 'b') { $item->{units} = 'bps'; }
+        elsif ($item->{units} !~ /\/sec$|ps$/) { $item->{units} .= '/sec'; }
+    }
+
+    return @pre;
+}
+
+sub add_valuemap_if_needed {
+    my ($template, $node, $item) = @_;
+    return unless $node->{enums} && ref($node->{enums}) eq 'HASH' && scalar keys %{ $node->{enums} };
+
+    my $name = "$node->{moduleID}::$node->{label}";
+    $name = substr($name, 0, 61) . '...' if length($name) > 64;
+
+    my @mappings;
+    foreach my $newvalue (sort { $node->{enums}{$a} <=> $node->{enums}{$b} } keys %{ $node->{enums} }) {
+        push @mappings, { value => "$node->{enums}{$newvalue}", newvalue => "$newvalue" };
+    }
+
+    $template->{_valuemap_seen}{$name} = 1;
+    $template->{_valuemap_data}{$name} = { name => $name, mappings => \@mappings };
+    $item->{valuemap} = { name => $name };
 }
 
 sub node_is_valid_trap {
     my ($node) = @_;
-    return (defined($node->{ type }) && ($node->{ type } eq 'NOTIF' || $node->{ type } eq 'TRAP'));
+    return defined($node->{type}) && ($node->{type} eq 'NOTIF' || $node->{type} eq 'TRAP');
 }
 
 sub node_is_current {
     my ($node) = @_;
-    return (node_is_valid_trap($node) || (defined($node->{ status }) && $node->{ status } ne 'Obsolete'));
+    return 1 if node_is_valid_trap($node);
+    return defined($node->{status}) && $node->{status} ne 'Obsolete';
 }
 
 sub node_is_valid_scalar {
     my ($node) = @_;
-    return (
-        node_is_current($node)
-        && $node->{ type }
-        && (
-            $node->{ type } eq 'NOTIF' || $node->{ type } eq 'TRAP'
-            || (($node->{ access } || '') eq 'ReadOnly' || ($node->{ access } || '') eq 'ReadWrite')
-        )
-    );
+    return 0 unless node_is_current($node);
+    return 0 unless defined $node->{type};
+    return 1 if node_is_valid_trap($node);
+    my $access = $node->{access} || '';
+    return $access eq 'ReadOnly' || $access eq 'ReadWrite' || $access eq 'ReadCreate';
 }
 
 sub node_is_valid_table {
     my ($node) = @_;
-    return (
-        node_is_current($node)
-        && (($node->{ access } || '') eq 'NoAccess')
-        && $node->{ children }
-        && (scalar @{ $node->{ children } }) == 1
-        && (($node->{ children }[0]->{ access } || '') eq 'NoAccess')
-        && $node->{ children }[0]->{ indexes }
-        && (scalar @{ $node->{ children }[0]->{ indexes } })
-    );
+    return 0 unless node_is_current($node);
+    return 0 unless ($node->{access} || '') eq 'NoAccess';
+    return 0 unless $node->{children} && ref($node->{children}) eq 'ARRAY';
+    return 0 unless scalar @{ $node->{children} } == 1;
+
+    my $row = $node->{children}[0];
+    return 0 unless ($row->{access} || '') eq 'NoAccess';
+    return 0 unless $row->{indexes} && ref($row->{indexes}) eq 'ARRAY' && scalar @{ $row->{indexes} };
+    return 1;
 }
 
-sub build_modern_table_discovery {
-    my ($template, $table, $appname) = @_;
-    my $row = $table->{ children }[0];
+sub item_tags {
+    my ($component) = @_;
+    return [ { tag => 'component', value => clean_str($component) } ];
+}
 
-    print STDERR "Warning: $table->{ moduleID }::$table->{ label } appears to be a table but does not have the 'Table' suffix\n"
-        if ($table->{ label } !~ /Table/);
-    print STDERR "Warning: $row->{ moduleID }::$row->{ label } appears to be a table entry but does not have the 'Entry' suffix\n"
-        if ($row->{ label } !~ /Entry/);
+sub base_snmp_item {
+    my ($node, $key, $name) = @_;
+    my $item = {
+        uuid       => uuid_for('item', $key),
+        name       => clean_str($name || $node->{label}),
+        type       => 'SNMP_AGENT',
+        snmp_oid   => $node->{objectID},
+        key        => $key,
+        delay      => $opts{delay},
+        history    => $opts{history},
+        status     => $opts{enableitems} ? 'ENABLED' : 'DISABLED',
+        value_type => value_type_for_node($node),
+        tags       => item_tags($node->{moduleID} || 'SNMP'),
+    };
 
-    my @columns = grep { node_is_valid_scalar($_) } @{ $row->{ children } };
+    $item->{trends} = $opts{trends} if $item->{value_type} eq 'FLOAT' || $item->{value_type} eq 'UNSIGNED';
+    my @pre = normalize_units_and_preproc($node, $item);
+    $item->{preprocessing} = \@pre if @pre;
+    my $desc = clean_str($node->{description});
+    $item->{description} = $desc if $desc ne '';
+    return $item;
+}
+
+sub make_scalar_item {
+    my ($template, $node) = @_;
+    my $key = zbx_key_safe(($node->{moduleID} || 'MIB') . '.' . ($node->{label} || $node->{objectID}));
+    my $item = base_snmp_item($node, $key, $node->{label});
+    $item->{snmp_oid} = $node->{objectID} . '.0';
+    add_valuemap_if_needed($template, $node, $item);
+    push @{ $template->{items} }, $item;
+}
+
+sub make_trap_item {
+    my ($template, $node) = @_;
+    my $oid = $node->{objectID} || '';
+    my $escaped = $oid;
+    $escaped =~ s/\./\\./g;
+    my $key = 'snmptrap["\\s' . $escaped . '\\s"]';
+    my $item = {
+        uuid       => uuid_for('trap', $key),
+        name       => clean_str('SNMP Trap: ' . ($node->{moduleID} || '') . '::' . ($node->{label} || $oid)),
+        type       => 'SNMP_TRAP',
+        key        => $key,
+        history    => $opts{history},
+        trends     => '0',
+        status     => $opts{enableitems} ? 'ENABLED' : 'DISABLED',
+        value_type => 'LOG',
+        logtimefmt => 'hh:mm:ss dd/MM/yyyy',
+        tags       => item_tags($node->{moduleID} || 'SNMP trap'),
+    };
+    my $desc = clean_str($node->{description});
+    $item->{description} = $desc if $desc ne '';
+    push @{ $template->{items} }, $item;
+}
+
+sub make_table {
+    my ($template, $table) = @_;
+    my $row = $table->{children}[0];
+    my @columns = grep { node_is_valid_scalar($_) && !node_is_valid_trap($_) } @{ $row->{children} || [] };
+
     if (!@columns) {
-        print STDERR "No readable scalar columns found in table $table->{ moduleID }::$table->{ label } ($table->{ objectID })\n";
+        warn "No readable scalar columns in table $table->{moduleID}::$table->{label} ($table->{objectID})\n";
         return;
     }
 
-    my $base = zbx_key_safe("$table->{ moduleID }.$table->{ label }");
-    my $walk_key = "$base.walk";
+    my $table_name = clean_str(($table->{moduleID} || 'MIB') . '::' . ($table->{label} || $table->{objectID}));
+    my $base_key = zbx_key_safe(($table->{moduleID} || 'MIB') . '.' . ($table->{label} || 'table'));
+    my $walk_key = $base_key . '.walk';
 
-    my $walk_item = {
-        %{ \%item_template },
-        name         => "$table->{ label } SNMP walk",
-        key          => $walk_key,
-        type         => $snmpver_map->{ $opts->{ snmpver } },
-        value_type   => ZBX_VAL_TYPE_TEXT,
-        snmp_oid     => "walk[$row->{ objectID }]",
-        delay        => $opts->{ delay },
-        history      => $opts->{ history },
-        trends       => '0',
-        description  => "Master SNMP walk item for $table->{ moduleID }::$table->{ label }. Dependent LLD and item prototypes use this value.",
-        applications => [{ name => $appname }]
+    my $master = {
+        uuid       => uuid_for('master_walk', $walk_key),
+        name       => clean_str(($table->{label} || 'Table') . ' SNMP walk'),
+        type       => 'SNMP_AGENT',
+        snmp_oid   => 'walk[' . $row->{objectID} . ']',
+        key        => $walk_key,
+        delay      => $opts{delay},
+        history    => $opts{history},
+        trends     => '0',
+        status     => $opts{enableitems} ? 'ENABLED' : 'DISABLED',
+        value_type => 'TEXT',
+        description => "Master SNMP walk item for $table_name. Used by dependent discovery and item prototypes.",
+        tags       => item_tags($table->{label} || 'table'),
     };
-    push(@{ $template->{ items } }, $walk_item);
-    $template->{ apptags }->{ $appname } = 1;
+    push @{ $template->{items} }, $master;
 
     my @lld_params;
-    foreach my $column (@columns) {
-        my $macro = '{#' . uc($column->{ label }) . '}';
-        push @lld_params, join("\n", $macro, $column->{ objectID }, oid_format_for_node($column));
+    foreach my $col (@columns) {
+        my $macro = '{#' . uc(zbx_key_safe($col->{label})) . '}';
+        $macro =~ s/[.\-:]/_/g;
+        push @lld_params, $macro, $col->{objectID}, snmp_walk_format_for_node($col);
     }
 
-    my $disc_rule = {
-        %{ \%disc_rule_template },
-        name           => "$row->{ label } Discovery",
-        key            => "$base.discovery",
-        type           => ZBX_ITEM_TYPE_DEPENDENT,
-        master_item    => { key => $walk_key },
-        snmp_oid       => '',
-        delay          => '0',
-        lifetime       => '30d',
-        preprocessing  => [{
-            type                 => ZBX_PREPROC_SNMP_WALK_TO_JSON,
-            params               => join("\n", @lld_params),
-            error_handler        => 0,
-            error_handler_params => ''
-        }],
-        item_prototypes    => [],
-        graph_prototypes   => [],
-        trigger_prototypes => [],
-        host_prototypes    => []
+    my $discovery = {
+        uuid        => uuid_for('discovery', $base_key . '.discovery'),
+        name        => clean_str(($row->{label} || $table->{label}) . ' discovery'),
+        type        => 'DEPENDENT',
+        key         => $base_key . '.discovery',
+        delay       => '0',
+        lifetime    => '30d',
+        status      => $opts{enableitems} ? 'ENABLED' : 'DISABLED',
+        master_item => { key => $walk_key },
+        preprocessing => [
+            {
+                type       => 'SNMP_WALK_TO_JSON',
+                parameters => \@lld_params,
+            }
+        ],
+        item_prototypes => [],
     };
 
-    delete($disc_rule->{ applications });
-    delete($disc_rule->{ data_type });
-
-    foreach my $column (@columns) {
-        my $proto = node_to_item($column, \%item_proto_template);
-        my $fmt = oid_format_for_node($column);
-        my $key_label = zbx_key_safe($column->{ label });
-
-        $proto->{ name }        = "$column->{ label } for {#SNMPINDEX}";
-        $proto->{ key }         = "$key_label[{#SNMPINDEX}]";
-        $proto->{ type }        = ZBX_ITEM_TYPE_DEPENDENT;
-        $proto->{ snmp_oid }    = '';
-        $proto->{ master_item } = { key => $walk_key };
-        $proto->{ delay }       = '0';
-        $proto->{ preprocessing } = [{
-            type                 => ZBX_PREPROC_SNMP_WALK_VALUE,
-            params               => "$column->{ objectID}.{#SNMPINDEX}\n$fmt",
-            error_handler        => 0,
-            error_handler_params => ''
-        }];
-        $proto->{ applications } = [{ name => $appname }];
-
-        push(@{ $disc_rule->{ item_prototypes } }, $proto);
-        $template->{ apptags }->{ $appname } = 1;
+    foreach my $col (@columns) {
+        my $key_label = zbx_key_safe($col->{label});
+        my $proto_key = $base_key . '.' . $key_label . '[{#SNMPINDEX}]';
+        my $proto = {
+            uuid        => uuid_for('prototype', $proto_key),
+            name        => clean_str(($col->{label} || 'column') . ' [{#SNMPINDEX}]'),
+            type        => 'DEPENDENT',
+            key         => $proto_key,
+            delay       => '0',
+            history     => $opts{history},
+            status      => $opts{enableitems} ? 'ENABLED' : 'DISABLED',
+            value_type  => value_type_for_node($col),
+            master_item => { key => $walk_key },
+            preprocessing => [
+                {
+                    type       => 'SNMP_WALK_VALUE',
+                    parameters => [ $col->{objectID} . '.{#SNMPINDEX}', snmp_walk_format_for_node($col) ],
+                }
+            ],
+            tags => item_tags($table->{label} || 'table'),
+        };
+        $proto->{trends} = $opts{trends} if $proto->{value_type} eq 'FLOAT' || $proto->{value_type} eq 'UNSIGNED';
+        my @extra_pre = normalize_units_and_preproc($col, $proto);
+        push @{ $proto->{preprocessing} }, @extra_pre if @extra_pre;
+        my $desc = clean_str($col->{description});
+        $proto->{description} = $desc if $desc ne '';
+        add_valuemap_if_needed($template, $col, $proto);
+        push @{ $discovery->{item_prototypes} }, $proto;
     }
 
-    push(@{ $template->{ discovery_rules } }, $disc_rule);
+    push @{ $template->{discovery_rules} }, $discovery;
 }
 
-sub build_template {
+sub walk_tree {
     my ($template, $node) = @_;
 
-    if (node_is_current($node)) {
-        my $parent_label = $node->{ parent } ? $node->{ parent }->{ label } : $node->{ label };
-        my $appname = "$node->{ moduleID }::$parent_label";
-
-        if (node_is_valid_trap($node)) {
-            my $item = node_to_trapitem($node);
-            $item->{ applications } = [{ name => $appname }];
-            $template->{ apptags }->{ $appname } = 1;
-            push(@{ $template->{ items } }, $item );
-
-            foreach(@{ $node->{ children } || [] }) {
-                my $child_item = node_to_trapitem($_);
-                $child_item->{ applications } = [{ name => $appname }];
-                $template->{ apptags }->{ $appname } = 1;
-                push(@{ $template->{ items } }, $child_item );
-            }
-
-        } elsif (node_is_valid_scalar($node)) {
-            my $item = node_to_item($node);
-            $item->{ snmp_oid } = "$item->{ snmp_oid }.0";
-            $item->{ applications } = [{ name => $appname }];
-            $template->{ apptags }->{ $appname } = 1;
-            push(@{ $template->{ items } }, $item );
-
-        } elsif (node_is_valid_table($node)) {
-            build_modern_table_discovery($template, $node, $appname);
-        }
+    if (node_is_valid_trap($node)) {
+        make_trap_item($template, $node);
+    }
+    elsif (node_is_valid_table($node)) {
+        make_table($template, $node);
+        return; # children are table rows/columns; they are handled as prototypes above
+    }
+    elsif (node_is_valid_scalar($node)) {
+        make_scalar_item($template, $node);
     }
 
-    foreach my $child (@{ $node->{ children } || [] }) {
-        build_template($template, $child);
+    foreach my $child (@{ $node->{children} || [] }) {
+        walk_tree($template, $child);
     }
+}
+
+sub find_mib_node {
+    my ($oid) = @_;
+    return $SNMP::MIB{$oid} if exists $SNMP::MIB{$oid};
+
+    if ($oid =~ /^\d+(?:\.\d+)*$/) {
+        my $dot = '.' . $oid;
+        return $SNMP::MIB{$dot} if exists $SNMP::MIB{$dot};
+    }
+
+    # Try a case where user passed .numeric but Net-SNMP stores without exact objectID match.
+    foreach my $k ($oid, '.' . $oid) {
+        next unless defined $k;
+        my $n = $SNMP::MIB{$k};
+        return $n if $n;
+    }
+    return undef;
 }
 
 $SNMP::save_descriptions = 1;
 SNMP::initMib();
 
-if ($opts->{ oid } !~ m/^\./) { $opts->{ oid } = "." . $opts->{ oid }; }
-
-my $oid_root = $SNMP::MIB{ $opts->{ oid } };
-if (!$oid_root || $oid_root->{ objectID } ne $opts->{ oid }) {
-    print STDERR "OID $opts->{ oid } not found in MIB tree. Check MIBDIRS/MIBS and root OID.\n";
-    exit 1;
+my $root = find_mib_node($opts{oid});
+if (!$root) {
+    die "OID '$opts{oid}' not found in MIB tree. Check MIBS/MIBDIRS and try snmptranslate -On '$opts{oid}'.\n";
 }
 
-my $suffix = $opts->{ snmpver } > 2 ? " v$opts->{ snmpver }" : '';
-my $template_name = $opts->{ name } || "Template SNMP $oid_root->{ moduleID } - $oid_root->{ label }$suffix";
+my $root_oid = $root->{objectID} || $opts{oid};
+my $suffix = $opts{snmpver} > 2 ? " v$opts{snmpver}" : '';
+my $template_name = $opts{name} || 'Template SNMP ' . ($root->{moduleID} || 'MIB') . ' - ' . ($root->{label} || $root_oid) . $suffix;
+
 my $template = {
-    name            => $template_name,
+    uuid            => uuid_for('template', $template_name),
     template        => $template_name,
-    description     => "Generated by mib2zabbix_zbx7.pl. Tables use modern Zabbix 7.x SNMP walk[] + dependent LLD + dependent item prototypes.",
-    apptags         => {},
-    applications    => [],
-    discovery_rules => [],
-    groups          => [{ name => $opts->{ group } }],
+    name            => $template_name,
+    description     => "Generated by mib2zabbix_zbx7_fixed.pl. Scalar OIDs are SNMP_AGENT items. Tables use SNMP walk[] master items, dependent LLD rules and dependent item prototypes.",
+    groups          => [ { name => $opts{group} } ],
     items           => [],
+    discovery_rules => [],
     macros          => [
         { macro => '{$MIB2ZABBIX_CMD}', value => $cmd },
-        { macro => '{$OID}',            value => "$oid_root->{ objectID }" },
-        { macro => '{$OID_PATH}',       value => oid_path($oid_root) },
-        { macro => '{$OID_MOD}',        value => $oid_root->{ moduleID } },
-        { macro => '{$SNMP_PORT}',      value => $opts->{ snmpport } }
-    ]
+        { macro => '{$OID}',            value => $root_oid },
+        { macro => '{$OID_PATH}',       value => oid_path($root) },
+        { macro => '{$OID_MOD}',        value => ($root->{moduleID} || '') },
+        { macro => '{$SNMP_PORT}',      value => "$opts{snmpport}" },
+    ],
+    _valuemap_seen  => {},
+    _valuemap_data  => {},
 };
 
-if($opts->{ snmpver } < 3) {
-    push(@{ $template->{ macros } }, { macro => '{$SNMP_COMMUNITY}', value => $opts->{ snmpcomm } });
-} elsif($opts->{ snmpver } == 3) {
-    push(@{ $template->{ macros } }, { macro => '{$SNMP_USER}',     value => $opts->{ v3user } });
-    push(@{ $template->{ macros } }, { macro => '{$SNMP_CONTEXT}',  value => $opts->{ v3context } });
-    push(@{ $template->{ macros } }, { macro => '{$SNMP_AUTHPASS}', value => $opts->{ v3auth_pass } });
-    push(@{ $template->{ macros } }, { macro => '{$SNMP_PRIVPASS}', value => $opts->{ v3sec_pass } });
+if ($opts{snmpver} < 3) {
+    push @{ $template->{macros} }, { macro => '{$SNMP_COMMUNITY}', value => $opts{snmpcomm} };
+}
+else {
+    push @{ $template->{macros} }, { macro => '{$SNMP_USER}',     value => $opts{v3user} };
+    push @{ $template->{macros} }, { macro => '{$SNMP_CONTEXT}',  value => $opts{v3context} };
+    push @{ $template->{macros} }, { macro => '{$SNMP_AUTHPASS}', value => $opts{v3auth_pass} };
+    push @{ $template->{macros} }, { macro => '{$SNMP_PRIVPASS}', value => $opts{v3sec_pass} };
 }
 
-build_template($template, $oid_root);
+walk_tree($template, $root);
 
-@{ $template->{ applications } } = map { { name => $_ } } sort keys %{ $template->{ apptags } };
-delete($template->{ apptags });
+my @valuemaps = map { $template->{_valuemap_data}{$_} } sort keys %{ $template->{_valuemap_seen} };
+delete $template->{_valuemap_seen};
+delete $template->{_valuemap_data};
+$template->{valuemaps} = \@valuemaps if @valuemaps;
+delete $template->{items} unless @{ $template->{items} };
+delete $template->{discovery_rules} unless @{ $template->{discovery_rules} };
 
-my $time = time();
-my $output = {
-    version     => '7.0',
-    date        => time2str("%Y-%m-%dT%H:%M:%SZ", $time),
-    groups      => $template->{ groups },
-    templates   => [$template],
-    triggers    => [],
-    graphs      => [],
-    value_maps  => [%{ $valuemaps } ? $valuemaps : ()]
-};
-
-my $fh = *STDOUT;
-if ($opts->{ filename }) {
-    open($fh, ">$opts->{ filename }") or die "$!";
-}
-
-XMLout($output,
-    OutputFile      => \$fh,
-    XMLDecl         => "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
-    RootName        => 'zabbix_export',
-    NoAttr          => 1,
-    SuppressEmpty   => undef,
-    GroupTags       => {
-        'applications'          => 'application',
-        'groups'                => 'group',
-        'templates'             => 'template',
-        'items'                 => 'item',
-        'macros'                => 'macro',
-        'discovery_rules'       => 'discovery_rule',
-        'item_prototypes'       => 'item_prototype',
-        'trigger_prototypes'    => 'trigger_prototype',
-        'graph_prototypes'      => 'graph_prototype',
-        'host_prototypes'       => 'host_prototype',
-        'value_maps'            => %{ $valuemaps } ? 'value_map' : undef,
-        'mappings'              => 'mapping',
-        'preprocessing'         => 'step'
+my $export = {
+    zabbix_export => {
+        version => '7.0',
+        template_groups => [
+            { uuid => uuid_for('template_group', $opts{group}), name => $opts{group} }
+        ],
+        templates => [ $template ],
     }
-);
+};
 
-close $fh if ($opts->{ filename });
+my $json = JSON::PP->new->canonical(0)->pretty(1)->encode($export);
+
+if ($opts{filename}) {
+    open my $fh, '>:encoding(UTF-8)', $opts{filename} or die "Cannot write $opts{filename}: $!\n";
+    print {$fh} $json;
+    close $fh;
+}
+else {
+    print $json;
+}
+
